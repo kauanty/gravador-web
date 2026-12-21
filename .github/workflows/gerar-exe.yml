@@ -25,6 +25,8 @@ jobs:
           python testes/teste_rotina.py msedge
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python testes/teste_cobertura.py msedge
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python testes/teste_clique_lento.py msedge
       - run: python gerar_exe.py
       - name: Verificar se o programa abre
         shell: pwsh

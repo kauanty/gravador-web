@@ -19,6 +19,7 @@ import scripts_js as js
 VERSAO_FLUXO = 1
 ESPERA_ELEMENTO = 30       # segundos procurando um elemento
 ESPERA_AJAX = 60           # segundos esperando a tela terminar de atualizar
+ESPERA_RESPOSTA = 120      # segundos esperando o site responder a um clique
 ESPERA_DOWNLOAD = 180      # segundos esperando um arquivo
 ACOES = {"clicar", "duplo_clique", "preencher", "selecionar", "tecla", "dialogo"}
 
@@ -390,31 +391,37 @@ def _localizar(s: Sessao, passo: dict):
 
 
 def _clicar(s: Sessao, el, duplo=False) -> None:
-    """Clique normal; se algo cobre o centro do elemento, procura um ponto livre dele.
+    """Clica uma única vez, contornando elementos cobertos pela célula ao lado.
 
+    As tentativas usam trial=True, que só verifica se dá para clicar. O clique de verdade acontece
+    uma vez e nunca é repetido: a resposta pode demorar, e repetir enviaria a ação em dobro.
     Uma cobertura vinda de outra parte da tela (ex.: "Carregando...") é aguardada, não contornada.
     """
     limite = time.monotonic() + ESPERA_ELEMENTO
     clicar = el.dblclick if duplo else el.click
+    opcoes = {}
     while True:
         s.verificar_cancelamento()
         try:
-            return clicar(timeout=3000)
+            clicar(trial=True, timeout=3000, **opcoes)
+            break
         except TempoEsgotado as e:
-            if "intercepts pointer events" not in str(e):
-                if time.monotonic() > limite:
-                    raise
-                continue
-            situacao = el.evaluate(js.PONTO_LIVRE)
-            if situacao["ponto"]:
-                try:
-                    return clicar(position=situacao["ponto"], timeout=3000)
-                except TempoEsgotado:
-                    pass
-            elif situacao["vizinho"] and not duplo:
-                return el.evaluate("e => e.click()")     # totalmente coberto pela célula ao lado
             if time.monotonic() > limite:
                 raise
+            opcoes = {}
+            if "intercepts pointer events" in str(e):
+                situacao = el.evaluate(js.PONTO_LIVRE)
+                if situacao["ponto"]:
+                    opcoes = {"position": situacao["ponto"]}
+                elif situacao["vizinho"] and not duplo:
+                    el.evaluate("e => e.click()")        # totalmente coberto pela célula ao lado
+                    return
+    try:
+        clicar(timeout=ESPERA_RESPOSTA * 1000, **opcoes)
+    except TempoEsgotado as e:
+        if "performing" not in str(e):
+            raise                                        # não chegou a clicar
+        s.avisar("log", "O site está demorando para responder ao clique; continuo aguardando.")
 
 
 def _executar(s: Sessao, passo: dict) -> None:
@@ -452,7 +459,7 @@ def _diagnostico(s: Sessao, passos, indice, erro) -> Path:
             pass
         for n, quadro in enumerate(s.pagina.frames):
             try:
-                z.writestr(f"pagina_{n}.html", quadro.evaluate(js.HTML_MASCARADO))
+                z.writestr(f"pagina_{n}.html", "\ufeff" + quadro.evaluate(js.HTML_MASCARADO))   # BOM: acentos corretos
             except ErroPlaywright:
                 pass
     return destino
