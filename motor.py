@@ -389,13 +389,39 @@ def _localizar(s: Sessao, passo: dict):
     raise ErroRotina(f'Não encontrei "{passo["alvo"]["nome"]}" na tela em {ESPERA_ELEMENTO} segundos.')
 
 
+def _clicar(s: Sessao, el, duplo=False) -> None:
+    """Clique normal; se algo cobre o centro do elemento, procura um ponto livre dele.
+
+    Uma cobertura vinda de outra parte da tela (ex.: "Carregando...") é aguardada, não contornada.
+    """
+    limite = time.monotonic() + ESPERA_ELEMENTO
+    clicar = el.dblclick if duplo else el.click
+    while True:
+        s.verificar_cancelamento()
+        try:
+            return clicar(timeout=3000)
+        except TempoEsgotado as e:
+            if "intercepts pointer events" not in str(e):
+                if time.monotonic() > limite:
+                    raise
+                continue
+            situacao = el.evaluate(js.PONTO_LIVRE)
+            if situacao["ponto"]:
+                try:
+                    return clicar(position=situacao["ponto"], timeout=3000)
+                except TempoEsgotado:
+                    pass
+            elif situacao["vizinho"] and not duplo:
+                return el.evaluate("e => e.click()")     # totalmente coberto pela célula ao lado
+            if time.monotonic() > limite:
+                raise
+
+
 def _executar(s: Sessao, passo: dict) -> None:
     acao, valor = passo["acao"], passo.get("valor")
     el = _localizar(s, passo)
-    if acao == "clicar":
-        el.click()
-    elif acao == "duplo_clique":
-        el.dblclick()
+    if acao in ("clicar", "duplo_clique"):
+        _clicar(s, el, duplo=acao == "duplo_clique")
     elif acao == "tecla":
         el.press(valor)
     elif acao == "selecionar":
