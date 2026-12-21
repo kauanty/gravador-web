@@ -1,0 +1,39 @@
+name: Gerar executável
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements.txt
+      - name: Testar gravação e repetição no Edge
+        run: python testes/teste_rotina.py msedge
+      - run: python gerar_exe.py
+      - name: Verificar se o programa abre
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/GravadorWeb/GravadorWeb.exe -PassThru
+          Start-Sleep 10
+          $p.Refresh()
+          if ($p.HasExited) { throw "O programa fechou sozinho (código $($p.ExitCode))" }
+          if ($p.MainWindowTitle -notlike "Gravador Web*") { throw "Janela inesperada: '$($p.MainWindowTitle)'" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GravadorWeb-windows
+          path: dist/GravadorWeb/
+          if-no-files-found: error
