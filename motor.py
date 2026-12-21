@@ -1,8 +1,13 @@
 """Motor do gravador: grava e repete rotinas usando o Edge ou o Chrome já instalado."""
 from __future__ import annotations
 
+import csv
+import ctypes
+import hashlib
 import json
+import os
 import re
+import sys
 import threading
 import time
 import zipfile
@@ -16,7 +21,7 @@ from playwright.sync_api import sync_playwright
 
 import scripts_js as js
 
-VERSAO_FLUXO = 1
+VERSOES_FLUXO = (1, 2)      # 2 = fluxo com campos ligados a colunas do Excel
 ESPERA_ELEMENTO = 30       # segundos procurando um elemento
 ESPERA_AJAX = 60           # segundos esperando a tela terminar de atualizar
 ESPERA_RESPOSTA = 120      # segundos esperando o site responder a um clique
@@ -26,6 +31,20 @@ ACOES = {"clicar", "duplo_clique", "preencher", "selecionar", "tecla", "dialogo"
 
 class ErroRotina(Exception):
     """Erro com mensagem pronta para mostrar ao usuário."""
+
+
+class ErroSite(ErroRotina):
+    """O site não abriu."""
+
+
+class ErroFatal(ErroRotina):
+    """Não adianta continuar com as próximas linhas (login recusado, navegador fechado)."""
+
+
+class ErroPasso(ErroRotina):
+    def __init__(self, resumo, pacote):
+        super().__init__(resumo + (f"\n\nDiagnóstico salvo em:\n{pacote}" if pacote else ""))
+        self.resumo = " ".join(resumo.split())
 
 
 class Cancelado(Exception):
@@ -45,9 +64,9 @@ def normalizar_url(url: str) -> str:
 
 
 def salvar_fluxo(caminho, url: str, passos: list) -> None:
-    """Salva a rotina. Valores de campos de senha nunca vão para o arquivo."""
-    limpos = [{**p, "valor": None} if p.get("sensivel") else p for p in passos]
-    dados = {"versao": VERSAO_FLUXO, "url": url, "passos": limpos}
+    """Salva a rotina. Senhas e exemplos de campos ligados ao Excel não vão para o arquivo."""
+    limpos = [{**p, "valor": None} if p.get("sensivel") or p.get("coluna") else p for p in passos]
+    dados = {"versao": 2 if any(p.get("coluna") for p in passos) else 1, "url": url, "passos": limpos}
     Path(caminho).write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -58,7 +77,7 @@ def abrir_fluxo(caminho) -> tuple[str, list]:
         validos = all(p["acao"] in ACOES and (p["acao"] == "dialogo" or p["alvo"]["seletores"]) for p in passos)
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise ErroRotina("Este arquivo não é um fluxo válido.") from e
-    if versao != VERSAO_FLUXO or not validos:
+    if versao not in VERSOES_FLUXO or not validos:
         raise ErroRotina("Este fluxo não é compatível com esta versão do programa.")
     return url, passos
 
@@ -67,8 +86,11 @@ def descrever_passo(p: dict) -> str:
     nome = (p.get("alvo") or {}).get("nome", "")
     acao = p["acao"]
     if acao == "preencher":
-        valor = "••••••" if p.get("sensivel") else p["valor"]
-        texto = f'Preencher "{nome}" com "{valor}"'
+        if p.get("coluna"):
+            texto = f'Preencher "{nome}" com a coluna [{p["coluna"]}]'
+        else:
+            valor = "••••••" if p.get("sensivel") else p["valor"]
+            texto = f'Preencher "{nome}" com "{valor}"'
     elif acao == "selecionar":
         texto = f'Selecionar "{", ".join(p["valor"])}" em "{nome}"'
     elif acao == "tecla":
@@ -106,6 +128,20 @@ def nome_livre(pasta: Path, nome: str) -> Path:
         destino = pasta / f"{Path(nome).stem} ({n}){Path(nome).suffix}"
         n += 1
     return destino
+
+
+def chave_arquivo(nome: str) -> str:
+    """Chave para comparar nomes: "Doc.PDF" e "doc" resultam no mesmo arquivo."""
+    return re.sub(r"\.(pdf|xlsx?|csv|zip|docx?|txt|xml)$", "", nome.strip().lower())
+
+
+def ja_baixados(pasta: Path, nome: str, quantidade: int) -> bool:
+    if not pasta.is_dir():
+        return False
+    base = chave_arquivo(nome)
+    esperados = {base} | {f"{base} ({n})" for n in range(2, quantidade + 1)}
+    existentes = {f.stem.lower() for f in pasta.iterdir() if f.is_file() and f.suffix != ".parcial"}
+    return esperados <= existentes
 
 
 class Sessao:
@@ -158,14 +194,14 @@ class Sessao:
         except ErroPlaywright as e:
             self.verificar_cancelamento()
             if recusas or "ERR_INVALID_AUTH_CREDENTIALS" in str(e):
-                raise ErroRotina(self._motivo_recusa(recusas)) from e
-            raise ErroRotina(f"Não consegui abrir o site.\n\nDetalhe: {str(e).splitlines()[0]}") from e
+                raise ErroFatal(self._motivo_recusa(recusas)) from e
+            raise ErroSite(f"Não consegui abrir o site.\n\nDetalhe: {str(e).splitlines()[0]}") from e
         finally:
             self.pagina.remove_listener("response", ouvinte)
         if r and r.status == 401:
-            raise ErroRotina(self._motivo_recusa([r.url]))
+            raise ErroFatal(self._motivo_recusa([r.url]))
         if r and r.status >= 400:
-            raise ErroRotina(f"O site respondeu com erro {r.status}.")
+            raise ErroSite(f"O site respondeu com erro {r.status}.")
 
     def _motivo_recusa(self, enderecos) -> str:
         if not self.usuario:
@@ -180,9 +216,16 @@ class Sessao:
         if self.cancelar.is_set():
             raise Cancelado
 
-    def salvar_download(self, download) -> Path:
-        destino = nome_livre(self.pasta, download.suggested_filename)
-        download.save_as(destino)
+    def salvar_download(self, download, nome=None) -> Path:
+        sugerido = download.suggested_filename
+        if nome:
+            extensao = Path(sugerido).suffix
+            sugerido = nome if nome.lower().endswith(extensao.lower()) else nome + extensao
+        destino = nome_livre(self.pasta, sugerido)
+        # Só recebe o nome final depois de completo; a retomada depende disso.
+        parcial = destino.with_name(destino.name + ".parcial")
+        download.save_as(parcial)
+        os.replace(parcial, destino)
         self.avisar("log", f"Arquivo salvo: {destino.name}")
         return destino
 
@@ -255,53 +298,166 @@ def _identificar_frame(quadro):
 
 # ---------------------------------------------------------------- repetição
 def repetir(sessao: Sessao, passos: list) -> list[Path]:
-    """Refaz todos os passos. Em caso de falha, gera o pacote de diagnóstico."""
+    """Refaz todos os passos uma vez. Em caso de falha, gera o pacote de diagnóstico."""
     arquivos: list[Path] = []
     with sessao as s:
-        s.pagina = s.contexto.new_page()
-        respostas: list = []
-
-        def ao_abrir_dialogo(d):
-            esperado = respostas.pop(0) if respostas else None
-            if esperado is None:
-                s.avisar("log", f'Aviso inesperado do site: "{d.message}"')
-                aceitar, texto = d.type in ("alert", "beforeunload"), None
-            else:
-                aceitar = esperado["valor"] not in (False, None)
-                texto = esperado["valor"] if isinstance(esperado["valor"], str) else None
-            if aceitar:
-                d.accept(texto) if texto is not None else d.accept()
-            else:
-                d.dismiss()
-
-        s.pagina.on("dialog", ao_abrir_dialogo)
+        respostas = _nova_pagina(s)
         s.abrir_site()
-        for i, passo in enumerate(passos):
-            s.verificar_cancelamento()
-            s.avisar("andamento", i)
-            if passo["acao"] == "dialogo":
-                continue                      # já respondido durante o passo que o abriu
-            respostas[:] = _dialogos_seguintes(passos, i)
-            try:
-                _esperar_pronto(s)
-                if passo.get("baixa_arquivo"):
-                    with s.pagina.expect_download(timeout=ESPERA_DOWNLOAD * 1000) as d:
-                        _executar(s, passo)
-                    arquivos.append(s.salvar_download(d.value))
-                else:
-                    _executar(s, passo)
-            except (ErroPlaywright, ErroRotina) as e:
-                s.verificar_cancelamento()
-                if s.pagina.is_closed():
-                    raise ErroRotina("O navegador foi fechado antes do fim da rotina.") from e
-                motivo = "O arquivo esperado não foi baixado." \
-                    if isinstance(e, TempoEsgotado) and passo.get("baixa_arquivo") else str(e).splitlines()[0]
-                pacote = _diagnostico(s, passos, i, str(e))
-                raise ErroRotina(f"Falhou no passo {i + 1}: {descrever_passo(passo)}\n\n{motivo}\n\n"
-                                 f"Diagnóstico salvo em:\n{pacote}") from e
-        _esperar_pronto(s)
+        _rodar_passos(s, passos, respostas, arquivos)
         s.pagina.wait_for_timeout(1500)       # deixa a pessoa ver o resultado
     return arquivos
+
+
+def executar_linhas(sessao: Sessao, linhas: list[dict]) -> dict:
+    """Roda a rotina para cada linha, voltando ao site inicial. Erro em uma linha não para as outras."""
+    total = {"ok": 0, "erro": 0, "pulada": 0}
+    sem_abrir = diagnosticos = 0
+    controle = sessao.pasta / "concluidas.json"
+    feitas = _ler_concluidas(sessao.pasta)
+    _impedir_suspensao(True)
+    try:
+        with sessao as s, open(s.pasta / f"log_{datetime.now():%Y-%m-%d_%H%M%S}.csv", "w",
+                               newline="", encoding="utf-8-sig") as arq:
+            log = csv.writer(arq, delimiter=";")
+            log.writerow(["Data e hora", "Linha", "Arquivo", "Situação", "Mensagem"])
+
+            def registrar(item, situacao, mensagem=""):
+                log.writerow([f"{datetime.now():%d/%m/%Y %H:%M:%S}", item["linha"], item["arquivo"],
+                              situacao, mensagem])
+                arq.flush()
+                rotulo = f'Linha {item["linha"]}' + (f' ({item["arquivo"]})' if item["arquivo"] else "")
+                s.avisar("log", f"{rotulo}: {situacao}" + (f" - {mensagem}" if mensagem else ""))
+
+            respostas = _nova_pagina(s)
+            for n, item in enumerate(linhas):
+                s.verificar_cancelamento()
+                s.avisar("progresso", (n, len(linhas)))
+                if concluida(s.pasta, item, feitas):
+                    total["pulada"] += 1
+                    registrar(item, "Já concluída")
+                    continue
+                if item["erro"]:
+                    total["erro"] += 1
+                    registrar(item, "ERRO", item["erro"])
+                    continue
+                arquivos: list[Path] = []
+                try:
+                    s.abrir_site()
+                    sem_abrir = 0
+                    _rodar_passos(s, item["passos"], respostas, arquivos, item["arquivo"], diagnosticos < 3)
+                except ErroSite as e:
+                    total["erro"] += 1
+                    sem_abrir += 1
+                    registrar(item, "ERRO", " ".join(str(e).split()))
+                    if sem_abrir == 3:
+                        raise ErroRotina("O site não abriu em 3 linhas seguidas, então parei. Quando ele voltar, "
+                                         "execute de novo: as linhas concluídas serão puladas.") from e
+                except ErroPasso as e:
+                    _apagar(arquivos)         # linha incompleta não pode contar como concluída
+                    total["erro"] += 1
+                    diagnosticos += 1
+                    registrar(item, "ERRO", e.resumo)
+                except BaseException as e:
+                    _apagar(arquivos)
+                    registrar(item, "Interrompida", " ".join(str(e).split()))
+                    raise
+                else:
+                    total["ok"] += 1
+                    if not arquivos:
+                        feitas.add(_chave(item))
+                        controle.write_text(json.dumps(sorted(feitas)), encoding="utf-8")
+                    registrar(item, "OK")
+            s.avisar("progresso", (len(linhas), len(linhas)))
+    finally:
+        _impedir_suspensao(False)
+    return total
+
+
+def concluida(pasta: Path, item: dict, feitas=None) -> bool:
+    if item["passos"] is None:
+        return False
+    downloads = sum(bool(p.get("baixa_arquivo")) for p in item["passos"])
+    if downloads:
+        return ja_baixados(pasta, item["arquivo"], downloads)
+    return _chave(item) in (_ler_concluidas(pasta) if feitas is None else feitas)
+
+
+def _chave(item) -> str:
+    dados = [item["linha"], [[p["acao"], p.get("valor"), p.get("alvo")]
+                             for p in item["passos"] if not p.get("sensivel")]]
+    return hashlib.sha256(json.dumps(dados, sort_keys=True).encode()).hexdigest()
+
+
+def _ler_concluidas(pasta: Path) -> set:
+    try:
+        return set(json.loads((pasta / "concluidas.json").read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as e:
+        raise ErroRotina("Não consegui ler o arquivo concluidas.json, que guarda as linhas prontas.") from e
+
+
+def _apagar(arquivos) -> None:
+    for a in arquivos:
+        a.unlink(missing_ok=True)
+
+
+def _impedir_suspensao(ligar: bool) -> None:
+    """No Windows, evita que o computador suspenda sozinho durante a execução."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000001 if ligar else 0x80000000))
+
+
+def _nova_pagina(s: Sessao) -> list:
+    """Abre a página e devolve a lista de respostas esperadas para os avisos do site."""
+    s.pagina = s.contexto.new_page()
+    respostas: list = []
+
+    def ao_abrir_dialogo(d):
+        if d.type == "beforeunload":
+            return d.accept()
+        esperado = respostas.pop(0) if respostas else None
+        if esperado is None:
+            s.avisar("log", f'Aviso inesperado do site: "{d.message}"')
+            aceitar, texto = d.type == "alert", None
+        else:
+            aceitar = esperado["valor"] not in (False, None)
+            texto = esperado["valor"] if isinstance(esperado["valor"], str) else None
+        if aceitar:
+            d.accept(texto) if texto is not None else d.accept()
+        else:
+            d.dismiss()
+
+    s.pagina.on("dialog", ao_abrir_dialogo)
+    return respostas
+
+
+def _rodar_passos(s: Sessao, passos, respostas, arquivos, nome=None, diagnosticar=True) -> None:
+    for i, passo in enumerate(passos):
+        s.verificar_cancelamento()
+        s.avisar("andamento", i)
+        if passo["acao"] == "dialogo":
+            continue                          # já respondido durante o passo que o abriu
+        respostas[:] = _dialogos_seguintes(passos, i)
+        try:
+            _esperar_pronto(s)
+            if passo.get("baixa_arquivo"):
+                with s.pagina.expect_download(timeout=ESPERA_DOWNLOAD * 1000) as d:
+                    _executar(s, passo)
+                arquivos.append(s.salvar_download(d.value, nome))
+            else:
+                _executar(s, passo)
+        except OSError as e:
+            raise ErroFatal(f"Não consegui salvar o arquivo na pasta: {e}") from e
+        except (ErroPlaywright, ErroRotina) as e:
+            s.verificar_cancelamento()
+            if s.pagina.is_closed() or not s.navegador.is_connected():
+                raise ErroFatal("O navegador foi fechado antes do fim da rotina.") from e
+            motivo = "O arquivo esperado não foi baixado." \
+                if isinstance(e, TempoEsgotado) and passo.get("baixa_arquivo") else str(e).splitlines()[0]
+            pacote = _diagnostico(s, passos, i, str(e)) if diagnosticar else None
+            raise ErroPasso(f"Falhou no passo {i + 1}: {descrever_passo(passo)}\n\n{motivo}", pacote) from e
+    _esperar_pronto(s)
 
 
 def _dialogos_seguintes(passos, i) -> list:
@@ -424,6 +580,12 @@ def _clicar(s: Sessao, el, duplo=False) -> None:
         s.avisar("log", "O site está demorando para responder ao clique; continuo aguardando.")
 
 
+def _mesmo_valor(obtido: str, esperado: str) -> bool:
+    """Aceita a pontuação que a máscara do site acrescenta (12345678900 -> 123.456.789-00)."""
+    a, b = (re.sub(r"[\W_]", "", t).lower() for t in (obtido, esperado))
+    return obtido == esperado or (a == b != "")
+
+
 def _executar(s: Sessao, passo: dict) -> None:
     acao, valor = passo["acao"], passo.get("valor")
     el = _localizar(s, passo)
@@ -437,14 +599,17 @@ def _executar(s: Sessao, passo: dict) -> None:
         if valor is None:
             raise ErroRotina(f'Falta informar a senha do campo "{passo["alvo"]["nome"]}".')
         el.fill(valor)
-        if el.input_value() != valor:         # campos com máscara preferem tecla por tecla
+        if not valor:
+            el.blur()
+            return
+        if not _mesmo_valor(el.input_value(), valor):         # campos com máscara preferem tecla por tecla
             el.press("Control+a")
             el.press("Delete")
             el.press_sequentially(re.sub(r"\D", "", valor) if re.fullmatch(r"[\d\W_]+", valor) else valor, delay=30)
         obtido = el.input_value()
         el.blur()                             # dispara o AJAX do campo
-        if obtido != valor:
-            raise ErroRotina(f'O campo "{passo["alvo"]["nome"]}" não aceitou o valor gravado.')
+        if not _mesmo_valor(obtido, valor):
+            raise ErroRotina(f'O campo "{passo["alvo"]["nome"]}" não aceitou o valor informado.')
 
 
 def _diagnostico(s: Sessao, passos, indice, erro) -> Path:

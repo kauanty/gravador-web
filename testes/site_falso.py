@@ -32,7 +32,7 @@ q('.data').addEventListener('input',e=>{let d=e.target.value.replace(/\D/g,'').s
 document.querySelectorAll('.ui-radiobutton-box').forEach(b=>b.onclick=()=>{document.querySelectorAll('.ui-radiobutton-box').forEach(x=>x.classList.remove('ui-state-active'));b.classList.add('ui-state-active');b.parentElement.querySelector('input').checked=true;est.pessoa=b.parentElement.querySelector('input').value});
 q('.ui-selectonemenu-trigger').onclick=()=>q('.painel').style.display='block';
 document.querySelectorAll('.painel li').forEach(l=>l.onclick=()=>{est.tipo=l.dataset.label;q('.ui-selectonemenu-label').textContent=l.dataset.label;q('.painel').style.display='none'});
-q('button').onclick=()=>{if(!confirm('Confirma pesquisa?'))return;const n=q('.doc').value,d=q('.data').value;ajax(()=>{
+q('button').onclick=()=>{if(!confirm('Confirma pesquisa?'))return;const n=q('.doc').value,d=q('.data').value;ajax(()=>{if(n==='FALHA')return;
 q('#res').innerHTML=`<table><tr><td>${n}</td><td><a id="form:tab:0:j_idt${k+9}" title="Baixar PDF" href="/pdf?doc=${encodeURIComponent(n)}&data=${encodeURIComponent(d)}&uf=${q('select').value}&pessoa=${est.pessoa}&tipo=${est.tipo}&urg=${q('input[type=checkbox]').checked}">⬇</a></td></tr></table>`})}
 })}
 </script></body></html>"""
