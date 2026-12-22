@@ -114,7 +114,7 @@ assert total == {"ok": 3, "erro": 2, "pulada": 0}, total
 assert pedidos == [("00123", "20/12/2026"), ("00456", "06/01/2026"), ("00789", "")], pedidos
 saida = execucoes[0]
 assert sorted(f.name for f in saida.glob("*.pdf")) == ["Doc A.pdf", "Doc C.pdf", "Doc D.pdf"]
-with open(next(saida.glob("log_*.csv")), encoding="utf-8-sig", newline="") as f:
+with open(saida / "log.csv", encoding="utf-8-sig", newline="") as f:
     log = list(csv.DictReader(f, delimiter=";"))
 assert [(r["Linha"], r["Situação"]) for r in log] == \
     [("2", "OK"), ("3", "ERRO"), ("5", "OK"), ("6", "OK"), ("7", "ERRO")], log
