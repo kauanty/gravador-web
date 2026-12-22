@@ -5,3 +5,7 @@ dist/
 *.spec
 *.fluxo.json
 diagnostico_*.zip
+Fluxos/
+Planilhas/
+Resultados/
+Diagnosticos/

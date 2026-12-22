@@ -22,7 +22,7 @@ from playwright.sync_api import sync_playwright
 import scripts_js as js
 
 VERSOES_FLUXO = (1, 2)      # 2 = fluxo com campos ligados a colunas do Excel
-ESPERA_ELEMENTO = 30       # segundos procurando um elemento
+ESPERA_ELEMENTO = 5        # segundos procurando um elemento (padrão; cada fluxo pode mudar)
 ESPERA_AJAX = 60           # segundos esperando a tela terminar de atualizar
 ESPERA_RESPOSTA = 120      # segundos esperando o site responder a um clique
 ESPERA_DOWNLOAD = 180      # segundos esperando um arquivo
@@ -63,23 +63,39 @@ def normalizar_url(url: str) -> str:
     return urlunsplit((p.scheme.lower(), p.netloc.rpartition("@")[2], p.path or "/", p.query, p.fragment))
 
 
-def salvar_fluxo(caminho, url: str, passos: list) -> None:
+def salvar_fluxo(caminho, url: str, passos: list, espera=None, planilha=None) -> None:
     """Salva a rotina. Senhas e exemplos de campos ligados ao Excel não vão para o arquivo."""
     limpos = [{**p, "valor": None} if p.get("sensivel") or p.get("coluna") else p for p in passos]
-    dados = {"versao": 2 if any(p.get("coluna") for p in passos) else 1, "url": url, "passos": limpos}
-    Path(caminho).write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+    dados = {"versao": 2, "url": url}
+    if espera:
+        dados["espera"] = int(espera)
+    if planilha:
+        dados["planilha"] = planilha
+    dados["passos"] = limpos
+    caminho = Path(caminho)
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    temporario.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporario, caminho)
 
 
-def abrir_fluxo(caminho) -> tuple[str, list]:
+def ler_fluxo(caminho) -> dict:
     try:
         dados = json.loads(Path(caminho).read_text(encoding="utf-8"))
-        versao, url, passos = dados["versao"], normalizar_url(dados["url"]), dados["passos"]
+        versao, passos, url = dados["versao"], dados["passos"], str(dados.get("url") or "")
         validos = all(p["acao"] in ACOES and (p["acao"] == "dialogo" or p["alvo"]["seletores"]) for p in passos)
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        espera = int(dados.get("espera") or ESPERA_ELEMENTO)
+        planilha = dados.get("planilha")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         raise ErroRotina("Este arquivo não é um fluxo válido.") from e
     if versao not in VERSOES_FLUXO or not validos:
         raise ErroRotina("Este fluxo não é compatível com esta versão do programa.")
-    return url, passos
+    return {"url": normalizar_url(url) if url.strip() else "", "passos": passos, "espera": espera,
+            "planilha": planilha if isinstance(planilha, dict) else None}
+
+
+def abrir_fluxo(caminho) -> tuple[str, list]:
+    dados = ler_fluxo(caminho)
+    return dados["url"], dados["passos"]
 
 
 def descrever_passo(p: dict) -> str:
@@ -147,10 +163,14 @@ def ja_baixados(pasta: Path, nome: str, quantidade: int) -> bool:
 class Sessao:
     """Uma janela do navegador. Deve ser usada inteira dentro de uma única thread."""
 
-    def __init__(self, url, usuario, senha, canal, pasta, avisar, cancelar: threading.Event, headless=False):
+    def __init__(self, url, usuario, senha, canal, pasta, avisar, cancelar: threading.Event, headless=False,
+                 espera=None, pasta_diagnostico=None):
         self.url = normalizar_url(url)
         self.usuario, self.senha, self.canal = usuario, senha, canal
         self.pasta = Path(pasta)
+        self.pasta_diagnostico = Path(pasta_diagnostico or pasta)
+        self.espera = espera or ESPERA_ELEMENTO
+        self._carregando: dict = {}           # navegações em andamento -> início
         self.avisar, self.cancelar, self.headless = avisar, cancelar, headless
 
     def __enter__(self):
@@ -173,6 +193,9 @@ class Sessao:
                                               "origin": f"{p.scheme}://{p.netloc}"}
             self.contexto = self.navegador.new_context(**opcoes)
             self.contexto.add_init_script(js.MONITOR)
+            self.contexto.on("request", self._ao_pedir)
+            self.contexto.on("requestfinished", lambda r: self._carregando.pop(r, None))
+            self.contexto.on("requestfailed", lambda r: self._carregando.pop(r, None))
             return self
         except BaseException:
             self._pw.stop()
@@ -211,6 +234,21 @@ class Sessao:
             return (f"O login foi pedido por outro endereço: {pedido.scheme}://{pedido.netloc}\n\n"
                     "Se for mesmo o seu sistema, use esse endereço no campo Site.")
         return "Usuário ou senha recusados pelo site."
+
+    def _ao_pedir(self, pedido):
+        try:
+            if pedido.is_navigation_request():
+                self._carregando[pedido] = time.monotonic()
+        except ErroPlaywright:
+            pass
+
+    def navegando(self) -> bool:
+        """Há uma página nova sendo carregada (ex.: depois de clicar em Consultar)."""
+        limite = time.monotonic() - ESPERA_AJAX
+        for pedido, inicio in list(self._carregando.items()):
+            if inicio < limite:
+                self._carregando.pop(pedido, None)
+        return bool(self._carregando)
 
     def verificar_cancelamento(self):
         if self.cancelar.is_set():
@@ -429,6 +467,7 @@ def _nova_pagina(s: Sessao) -> list:
             d.dismiss()
 
     s.pagina.on("dialog", ao_abrir_dialogo)
+    s.pagina.on("download", lambda _: s._carregando.clear())   # um download não vira página
     return respostas
 
 
@@ -470,21 +509,23 @@ def _dialogos_seguintes(passos, i) -> list:
 
 
 def _esperar_pronto(s: Sessao) -> None:
-    """Espera carregamento e AJAX terminarem e a tela ficar parada por um instante."""
+    """Espera navegação, carregamento e AJAX terminarem e a tela ficar parada por um instante."""
     limite, estaveis = time.monotonic() + ESPERA_AJAX, 0
-    while estaveis < 3:
+    while estaveis < 2:
         s.verificar_cancelamento()
         if time.monotonic() > limite:
             s.avisar("log", "A tela continua carregando; seguindo mesmo assim.")
             return
-        try:
-            pronto = all(q.evaluate(js.PRONTO) for q in s.pagina.frames if q.url != "about:blank")
-        except ErroPlaywright:
-            if s.pagina.is_closed():
-                raise
-            pronto = False                    # a página trocou no meio da consulta
+        pronto = not s.navegando()
+        if pronto:
+            try:
+                pronto = all(q.evaluate(js.PRONTO) for q in s.pagina.frames if q.url != "about:blank")
+            except ErroPlaywright:
+                if s.pagina.is_closed():
+                    raise
+                pronto = False                # a página trocou no meio da consulta
         estaveis = estaveis + 1 if pronto else 0
-        s.pagina.wait_for_timeout(100)
+        s.pagina.wait_for_timeout(50)
 
 
 def _achar_frame(s: Sessao, info):
@@ -503,25 +544,16 @@ def _achar_frame(s: Sessao, info):
 
 
 def _tentar_achar(quadro, alvo):
-    """Primeiro seletor que aponta para exatamente um elemento visível e do tipo certo."""
-    for sel in alvo["seletores"]:
-        base = quadro.locator(f'{sel["tipo"]}={sel["valor"]}')
-        visiveis = base.locator("visible=true")
-        if visiveis.count() != 1:
-            continue
-        tag, texto = visiveis.evaluate(
-            "e => [e.tagName.toLowerCase(), (e.innerText || e.value || '').replace(/\\s+/g, ' ').trim()]")
-        if tag != alvo["tag"]:
-            continue
-        # O caminho estrutural é frágil: só vale se o texto também bater.
-        if sel.get("estrutural") and alvo["texto"] and texto != alvo["texto"]:
-            continue
-        return visiveis
-    return None
+    """Primeiro seletor que aponta para exatamente um elemento visível e do tipo certo (uma ida à página)."""
+    i = quadro.evaluate(js.ESCOLHER, [alvo["seletores"], alvo["tag"], alvo.get("texto", "")])
+    if i < 0:
+        return None
+    sel = alvo["seletores"][i]
+    return quadro.locator(f'{sel["tipo"]}={sel["valor"]}').locator("visible=true").first
 
 
 def _localizar(s: Sessao, passo: dict):
-    limite = time.monotonic() + ESPERA_ELEMENTO
+    limite = time.monotonic() + s.espera
     while time.monotonic() < limite:
         s.verificar_cancelamento()
         try:
@@ -534,7 +566,7 @@ def _localizar(s: Sessao, passo: dict):
                     item = _tentar_achar(quadro, pai)
                     if item:
                         item.hover(timeout=2000)
-                        s.pagina.wait_for_timeout(250)
+                        s.pagina.wait_for_timeout(150)
                 if passo.get("menu"):
                     achado = _tentar_achar(quadro, passo["alvo"])
                     if achado:
@@ -542,8 +574,8 @@ def _localizar(s: Sessao, passo: dict):
         except ErroPlaywright:
             if s.pagina.is_closed():
                 raise
-        s.pagina.wait_for_timeout(250)
-    raise ErroRotina(f'Não encontrei "{passo["alvo"]["nome"]}" na tela em {ESPERA_ELEMENTO} segundos.')
+        s.pagina.wait_for_timeout(100)
+    raise ErroRotina(f'Não encontrei "{passo["alvo"]["nome"]}" na tela em {s.espera} segundos.')
 
 
 def _clicar(s: Sessao, el, duplo=False) -> None:
@@ -553,13 +585,13 @@ def _clicar(s: Sessao, el, duplo=False) -> None:
     uma vez e nunca é repetido: a resposta pode demorar, e repetir enviaria a ação em dobro.
     Uma cobertura vinda de outra parte da tela (ex.: "Carregando...") é aguardada, não contornada.
     """
-    limite = time.monotonic() + ESPERA_ELEMENTO
+    limite = time.monotonic() + s.espera
     clicar = el.dblclick if duplo else el.click
     opcoes = {}
     while True:
         s.verificar_cancelamento()
         try:
-            clicar(trial=True, timeout=3000, **opcoes)
+            clicar(trial=True, timeout=min(1000, s.espera * 1000), **opcoes)
             break
         except TempoEsgotado as e:
             if time.monotonic() > limite:
@@ -605,7 +637,7 @@ def _executar(s: Sessao, passo: dict) -> None:
         if not _mesmo_valor(el.input_value(), valor):         # campos com máscara preferem tecla por tecla
             el.press("Control+a")
             el.press("Delete")
-            el.press_sequentially(re.sub(r"\D", "", valor) if re.fullmatch(r"[\d\W_]+", valor) else valor, delay=30)
+            el.press_sequentially(re.sub(r"\D", "", valor) if re.fullmatch(r"[\d\W_]+", valor) else valor, delay=10)
         obtido = el.input_value()
         el.blur()                             # dispara o AJAX do campo
         if not _mesmo_valor(obtido, valor):
@@ -613,7 +645,8 @@ def _executar(s: Sessao, passo: dict) -> None:
 
 
 def _diagnostico(s: Sessao, passos, indice, erro) -> Path:
-    destino = nome_livre(s.pasta, f"diagnostico_{datetime.now():%Y-%m-%d_%H%M%S}.zip")
+    s.pasta_diagnostico.mkdir(parents=True, exist_ok=True)
+    destino = nome_livre(s.pasta_diagnostico, f"diagnostico_{datetime.now():%Y-%m-%d_%H%M%S}.zip")
     mascarados = [{**p, "valor": "***"} if p["acao"] == "preencher" else p for p in passos]
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("erro.txt", f"Passo {indice + 1} de {len(passos)}\nNavegador: {s.canal} {s.navegador.version}\n\n{erro}")
