@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gravador import automacao  # noqa: E402
+from src import motor  # noqa: E402
 
 CANAL = sys.argv[1] if len(sys.argv) > 1 else "msedge"
 pedidos = []
@@ -48,9 +48,9 @@ threading.Thread(target=servidor.serve_forever, daemon=True).start()
 passos = [clicar("Consultar", "input", '[id="f:consultar"]'), clicar("0", "input", 'input[name="r"][value="0"]'),
           clicar("Detalhar", "button", "#d")]
 url = f"http://127.0.0.1:{servidor.server_port}/"
-sessao = automacao.Sessao(url, "", "", CANAL, tempfile.mkdtemp(), lambda *_: None, threading.Event())
+sessao = motor.Sessao(url, "", "", CANAL, tempfile.mkdtemp(), lambda *_: None, threading.Event())
 try:
-    automacao.repetir(sessao, passos)
+    motor.repetir(sessao, passos)
 finally:
     print("Pedidos recebidos:", pedidos)
 assert pedidos == ["/resultado", "/detalhe"], pedidos

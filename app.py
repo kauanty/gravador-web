@@ -1,4 +1,4 @@
-"""Janela principal do Gravador Web."""
+"""Gravador Web: grava uma rotina num site e a repete com dados do Excel."""
 import re
 import shutil
 import threading
@@ -8,19 +8,145 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QFile, QFileSystemWatcher, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget, QComboBox,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
-from .. import automacao, caminhos, config
-from .. import planilha as xl
-from ..erros import Cancelado, ErroRotina
-from ..fluxo import descrever_passo, ler_fluxo, normalizar_url, salvar_fluxo
-from . import tema
-from .colunas import DialogoColunas
+from src import caminhos, motor
+from src import planilha as xl
+from src.motor import Cancelado, ErroRotina, descrever_passo, ler_fluxo, normalizar_url, salvar_fluxo
+
+
+# Cores que funcionam no tema claro e no escuro do sistema
+_CORES = {"erro": ("#b42318", "#ff8a80"), "ok": ("#166534", "#81c995")}
+
+
+def escuro(widget) -> bool:
+    return widget.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def colorir(rotulo, tipo=None) -> None:
+    """Pinta um texto de aviso; sem tipo, volta à cor padrão do sistema."""
+    rotulo.setStyleSheet(f"color: {_CORES[tipo][escuro(rotulo)]}" if tipo else "")
+
+
+FIXO = "Valor fixo"
+
+
+class DialogoColunas(QDialog):
+    """Escolhe, para cada campo preenchido na gravação, de onde vem o dado."""
+
+    def __init__(self, pai, passos, planilha):
+        super().__init__(pai)
+        self.setWindowTitle("Ligar colunas do Excel")
+        self.resize(1040, 420)
+        self.passos, self.planilha = passos, planilha
+        self.indices = xl.ligaveis(passos)
+        sugestoes = xl.sugerir(passos, planilha)
+        self.tabela = QTableWidget(len(self.indices), 6)
+        self.tabela.setHorizontalHeaderLabels([
+            "Campo no site", "Digitado na gravação", "De onde vem", "Formato", "Obrigatória",
+            f"Vai preencher (linha {planilha.linhas[0][0]})"])
+        self.tabela.verticalHeader().hide()
+        cabecalho = self.tabela.horizontalHeader()
+        cabecalho.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        cabecalho.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.controles = []
+        faltando = set()
+        for n, i in enumerate(self.indices):
+            p = passos[i]
+            coluna, formato = p.get("coluna"), p.get("formato", xl.COMO_ESTA)
+            if coluna and coluna not in planilha.titulos:
+                faltando.add(coluna)
+                coluna = None
+            if not coluna and i in sugestoes:
+                coluna, formato = sugestoes[i]
+            colunas = QComboBox()
+            colunas.addItem(FIXO, None)
+            for t in planilha.titulos:
+                colunas.addItem(t, t)
+            colunas.setCurrentIndex(max(0, colunas.findData(coluna)))
+            formatos = QComboBox()
+            formatos.addItems(xl.FORMATOS)
+            formatos.setCurrentText(formato)
+            obrigatoria = QCheckBox()
+            obrigatoria.setChecked(bool(p.get("obrigatoria")))
+            self._texto(n, 0, f'{i + 1}. {p["alvo"]["nome"]}')
+            self._texto(n, 1, p["valor"] if p["valor"] is not None else "(não salvo)")
+            for c, w in ((2, colunas), (3, formatos), (4, obrigatoria)):
+                self.tabela.setCellWidget(n, c, w)
+            self.controles.append((colunas, formatos, obrigatoria))
+            colunas.currentIndexChanged.connect(lambda _, n=n: self.trocar_coluna(n))
+            formatos.currentIndexChanged.connect(lambda _, n=n: self.mostrar_previa(n))
+            self.mostrar_previa(n)
+        ajuda = QLabel("Confira a última coluna: é o que será digitado no site. Cliques e seleções se repetem "
+                       "como foram gravados. A coluna Arquivo_Final dá nome aos downloads e não precisa ser ligada.")
+        ajuda.setWordWrap(True)
+        botoes = QDialogButtonBox()
+        botoes.addButton("Confirmar", QDialogButtonBox.ButtonRole.AcceptRole)
+        botoes.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        botoes.accepted.connect(self.accept)
+        botoes.rejected.connect(self.reject)
+        caixa = QVBoxLayout(self)
+        caixa.addWidget(ajuda)
+        if faltando:
+            aviso = QLabel("Esta planilha não tem: " + ", ".join(sorted(faltando)) + ". Escolha outra coluna.")
+            colorir(aviso, "erro")
+            caixa.addWidget(aviso)
+        caixa.addWidget(self.tabela)
+        caixa.addWidget(botoes)
+
+    def _texto(self, linha, coluna, texto):
+        item = QTableWidgetItem(texto)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setToolTip(texto)
+        self.tabela.setItem(linha, coluna, item)
+
+    def trocar_coluna(self, n):
+        colunas, formatos, _ = self.controles[n]
+        if colunas.currentData():
+            celula = self.planilha.linhas[0][1][colunas.currentData()]
+            formatos.setCurrentText(xl.formato_para(celula, self.passos[self.indices[n]]["valor"]))
+        self.mostrar_previa(n)
+
+    def mostrar_previa(self, n):
+        colunas, formatos, obrigatoria = self.controles[n]
+        titulo = colunas.currentData()
+        formatos.setEnabled(titulo is not None)
+        obrigatoria.setEnabled(titulo is not None)
+        if titulo is None:
+            valor = self.passos[self.indices[n]]["valor"]
+            texto = "(escolha uma coluna)" if valor is None else valor
+        else:
+            celula = self.planilha.linhas[0][1][titulo]
+            try:
+                texto = xl.texto_da_celula(celula, formatos.currentText()) or "(em branco)"
+            except ErroRotina as e:
+                texto = f"Atenção: {e}"
+        self._texto(n, 5, texto)
+
+    def accept(self):
+        for n, i in enumerate(self.indices):
+            if self.controles[n][0].currentData() is None and self.passos[i]["valor"] is None:
+                nome = self.passos[i]["alvo"]["nome"]
+                QMessageBox.warning(self, "Falta escolher", f'Escolha a coluna do campo "{nome}".')
+                return
+        super().accept()
+
+    def aplicar(self):
+        for n, i in enumerate(self.indices):
+            colunas, formatos, obrigatoria = self.controles[n]
+            p = self.passos[i]
+            for k in ("coluna", "formato", "obrigatoria"):
+                p.pop(k, None)
+            if colunas.currentData():
+                p.update(coluna=colunas.currentData(), formato=formatos.currentText(),
+                         obrigatoria=obrigatoria.isChecked())
+
 
 EXT = ".fluxo.json"
 
@@ -143,7 +269,7 @@ class Janela(QMainWindow):
         self.navegador = QComboBox()
         self.navegador.addItem("Google Chrome", "chrome")
         self.navegador.addItem("Microsoft Edge", "msedge")
-        self.espera = QSpinBox(minimum=2, maximum=120, value=config.ESPERA_ELEMENTO, suffix=" s")
+        self.espera = QSpinBox(minimum=2, maximum=120, value=motor.ESPERA_ELEMENTO, suffix=" s")
         self.espera.setToolTip("Se um botão ou campo não aparecer nesse tempo, a linha é marcada com erro e o app "
                                "segue para a próxima. Aumente se o site for lento.")
         self.espera.valueChanged.connect(lambda _: self.alterado())
@@ -299,7 +425,7 @@ class Janela(QMainWindow):
         else:
             self.r_planilha.setText("Nenhuma planilha anexada. Os campos podem ser preenchidos por colunas do Excel, "
                                     "uma linha por execução.")
-        tema.colorir(self.r_planilha, "erro" if erro else None)
+        colorir(self.r_planilha, "erro" if erro else None)
 
     def escrever(self, texto: str):
         self.log.appendPlainText(texto)
@@ -463,7 +589,7 @@ class Janela(QMainWindow):
         self.arquivo, self.passos, self.salvo = None, [], True
         self.planilha = self.aba = self.arquivo_planilha = None
         self.url.clear()
-        self.espera.setValue(config.ESPERA_ELEMENTO)
+        self.espera.setValue(motor.ESPERA_ELEMENTO)
         self._carregando = False
         self.tabela.clearSelection()
         self.mostrar_passos()
@@ -564,20 +690,20 @@ class Janela(QMainWindow):
         self.modo = modo
         pasta = caminhos.pasta_da_execucao(self.nome_atual())
         self.pasta_execucao = pasta
-        sessao = automacao.Sessao(url, self.usuario.text().strip(), self.senha.text(), self.navegador.currentData(),
+        sessao = motor.Sessao(url, self.usuario.text().strip(), self.senha.text(), self.navegador.currentData(),
                               pasta, self.evento.emit, self.parar, espera=self.espera.value(),
                               pasta_diagnostico=pasta)
 
         def trabalho():
             try:
                 if modo == "gravar":
-                    self.evento.emit("gravado", automacao.gravar(sessao))
+                    self.evento.emit("gravado", motor.gravar(sessao))
                 elif modo == "planilha":
                     anteriores = caminhos.execucoes_anteriores(self.nome_atual())
                     anteriores = [p for p in anteriores if p != pasta]
-                    self.evento.emit("planilha", automacao.executar_linhas(sessao, linhas, anteriores))
+                    self.evento.emit("planilha", motor.executar_linhas(sessao, linhas, anteriores))
                 else:
-                    self.evento.emit("repetido", automacao.repetir(sessao, passos))
+                    self.evento.emit("repetido", motor.repetir(sessao, passos))
             except Cancelado:
                 self.evento.emit("log", "Interrompido.")
             except ErroRotina as e:
@@ -822,7 +948,7 @@ class Janela(QMainWindow):
             self.planilha = xl.ler(self.arquivo_planilha, self.aba)
             linhas = xl.preparar(senhas, self.planilha)
             anteriores = caminhos.execucoes_anteriores(self.nome_atual())
-            prontas = sum(automacao.concluida(anteriores, i) for i in linhas)
+            prontas = sum(motor.concluida(anteriores, i) for i in linhas)
         except ErroRotina as e:
             QMessageBox.critical(self, "Planilha", str(e))
             return
@@ -894,10 +1020,14 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GravadorWeb.App")
     app = QApplication(sys.argv)            # estilo nativo: acompanha o tema claro/escuro do sistema
     app.setApplicationName("Gravador Web")
-    app.setWindowIcon(QIcon(str(caminhos.RECURSOS / "icone.png")))
+    app.setWindowIcon(QIcon(str(caminhos.ICONE)))
     avisos = caminhos.preparar()
     janela = Janela()
     for aviso in avisos:
         janela.escrever(aviso)
     janela.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

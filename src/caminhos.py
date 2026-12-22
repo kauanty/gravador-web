@@ -9,7 +9,7 @@ from pathlib import Path
 def _raiz() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[1]
+    return Path(__file__).resolve().parents[1]          # pasta do app.py
 
 
 def _gravavel(pasta: Path) -> bool:
@@ -24,7 +24,7 @@ def _gravavel(pasta: Path) -> bool:
 
 
 RAIZ = _raiz()
-RECURSOS = Path(getattr(sys, "_MEIPASS", RAIZ)) / "recursos"
+ICONE = Path(__file__).resolve().parent / "icone.png"
 DADOS = RAIZ / "Dados"
 SEM_PERMISSAO = not _gravavel(DADOS)
 if SEM_PERMISSAO:                      # ex.: programa dentro de "Arquivos de Programas"

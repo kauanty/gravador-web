@@ -11,8 +11,7 @@ from zipfile import BadZipFile
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-from .arquivos import chave_arquivo
-from .erros import ErroRotina
+from .motor import ErroRotina, chave_arquivo
 
 COLUNA_ARQUIVO = "Arquivo_Final"
 COMO_ESTA = "Como está na planilha"

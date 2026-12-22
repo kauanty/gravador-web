@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gravador import automacao  # noqa: E402
+from src import motor  # noqa: E402
 
 CANAL = sys.argv[1] if len(sys.argv) > 1 else "msedge"
 cliques = []
@@ -42,10 +42,10 @@ passo = {"acao": "clicar", "frame": None, "alvo": {
 for caso in CASOS:
     cliques.clear()
     url = f"http://127.0.0.1:{servidor.server_port}{caso}"
-    sessao = automacao.Sessao(url, "", "", CANAL, tempfile.mkdtemp(), lambda *_: None, threading.Event())
+    sessao = motor.Sessao(url, "", "", CANAL, tempfile.mkdtemp(), lambda *_: None, threading.Event())
     abrir, aberto = sessao.abrir_site, []
     sessao.abrir_site = lambda: (abrir(), aberto.append(time.monotonic()))
-    automacao.repetir(sessao, [passo])
+    motor.repetir(sessao, [passo])
     assert len(cliques) == 1, (caso, cliques)
     assert caso != "/carregando" or cliques[0] - aberto[0] > 4, "clicou com a tela bloqueada"
     print(caso, f"OK ({cliques[0] - aberto[0]:.1f}s)")

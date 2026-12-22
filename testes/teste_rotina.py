@@ -6,7 +6,7 @@ from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
 sys.path[:0] = [str(AQUI.parent), str(AQUI)]
-from gravador import automacao, erros, fluxo  # noqa: E402
+from src import motor  # noqa: E402
 import site_falso  # noqa: E402
 
 CANAL = sys.argv[1] if len(sys.argv) > 1 else "msedge"
@@ -14,7 +14,7 @@ PASTA = Path(tempfile.mkdtemp())
 
 
 def sessao(url, usuario="", senha="", parar=None):
-    return automacao.Sessao(url, usuario, senha, CANAL, PASTA, lambda *_: None, parar or threading.Event())
+    return motor.Sessao(url, usuario, senha, CANAL, PASTA, lambda *_: None, parar or threading.Event())
 
 
 def fazer_rotina(p):
@@ -51,12 +51,12 @@ def testar(exige_login):
         parar.set()
 
     s.abrir_site = abrir_e_agir
-    arquivo = PASTA / "t.fluxo.json"
-    fluxo.salvar_fluxo(arquivo, url, automacao.gravar(s))
-    _, passos = fluxo.abrir_fluxo(arquivo)
+    arquivo = PASTA / "t.motor.json"
+    motor.salvar_fluxo(arquivo, url, motor.gravar(s))
+    _, passos = motor.abrir_fluxo(arquivo)
     for p in passos:
-        print("  ", fluxo.descrever_passo(p))
-    baixados = automacao.repetir(sessao(url, *login), passos)
+        print("  ", motor.descrever_passo(p))
+    baixados = motor.repetir(sessao(url, *login), passos)
     assert len(baixados) == 1 and baixados[0].read_bytes().startswith(b"%PDF")
     pedidos = site_falso.recebidos
     assert len(pedidos) == 2 and pedidos[0] == pedidos[1], pedidos
@@ -65,8 +65,8 @@ def testar(exige_login):
     if exige_login:
         for ruim, texto in ((("", ""), "pede login"), (("maria", "errada"), "recusados")):
             try:
-                automacao.repetir(sessao(url, *ruim), passos)
-            except erros.ErroRotina as e:
+                motor.repetir(sessao(url, *ruim), passos)
+            except motor.ErroRotina as e:
                 assert texto in str(e), e
             else:
                 raise AssertionError("deveria ter recusado o login")
