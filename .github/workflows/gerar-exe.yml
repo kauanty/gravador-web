@@ -29,7 +29,13 @@ jobs:
           python testes/teste_clique_lento.py msedge
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python testes/teste_planilha.py msedge
-      - run: python gerar_exe.py
+      - name: Gerar executável
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name GravadorWeb
+          --icon recursos/icone.ico
+          --add-data "recursos;recursos"
+          --add-data "gravador/automacao/scripts;gravador/automacao/scripts"
+          --collect-all playwright iniciar.py
       - name: Verificar se o programa abre
         shell: pwsh
         run: |

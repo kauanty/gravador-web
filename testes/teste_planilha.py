@@ -11,13 +11,13 @@ from openpyxl import Workbook, load_workbook
 
 AQUI = Path(__file__).resolve().parent
 sys.path[:0] = [str(AQUI.parent), str(AQUI)]
-import motor  # noqa: E402
-import planilha as xl  # noqa: E402
+from gravador import automacao, config, erros, fluxo  # noqa: E402
+from gravador import planilha as xl  # noqa: E402
 import site_falso  # noqa: E402
 
 CANAL = sys.argv[1] if len(sys.argv) > 1 else "msedge"
 PASTA = Path(tempfile.mkdtemp())
-motor.ESPERA_ELEMENTO = 6
+config.ESPERA_ELEMENTO = 6
 
 
 def passo(acao, nome, tag, seletor, valor=None, **extra):
@@ -90,17 +90,21 @@ p = criar("dados.xlsx", cabecalho,
 for i, (coluna, formato) in xl.sugerir(passos, p).items():
     passos[i].update(coluna=coluna, formato=formato, obrigatoria=coluna == "Documento")
 assert [passos[1]["coluna"], passos[2]["coluna"], passos[2]["formato"]] == ["Documento", "Data", "dd/mm/aaaa"]
-motor.salvar_fluxo(PASTA / "f.json", "http://x/", passos)
+fluxo.salvar_fluxo(PASTA / "f.json", "http://x/", passos)
 assert "00123" not in (PASTA / "f.json").read_text(encoding="utf-8")
-_, passos = motor.abrir_fluxo(PASTA / "f.json")
+_, passos = fluxo.abrir_fluxo(PASTA / "f.json")
 
-url, saida = site_falso.subir(), PASTA / "saida"
+url, execucoes = site_falso.subir(), []
 
 
 def executar():
+    """Cada execução tem a própria pasta; as anteriores contam para a retomada."""
     site_falso.recebidos.clear()
-    sessao = motor.Sessao(url, "maria", "s3nha", CANAL, saida, lambda *_: None, threading.Event())
-    total = motor.executar_linhas(sessao, xl.preparar(passos, xl.ler(PASTA / "dados.xlsx", "Sheet")))
+    pasta = PASTA / f"execucao_{len(execucoes) + 1}"
+    sessao = automacao.Sessao(url, "maria", "s3nha", CANAL, pasta, lambda *_: None, threading.Event())
+    linhas = xl.preparar(passos, xl.ler(PASTA / "dados.xlsx", "Sheet"))
+    total = automacao.executar_linhas(sessao, linhas, list(execucoes))
+    execucoes.append(pasta)
     pedidos = [parse_qs(urlsplit(r).query, keep_blank_values=True) for r in site_falso.recebidos]
     return total, [(q["doc"][0], q["data"][0]) for q in pedidos]
 
@@ -108,6 +112,7 @@ def executar():
 total, pedidos = executar()
 assert total == {"ok": 3, "erro": 2, "pulada": 0}, total
 assert pedidos == [("00123", "20/12/2026"), ("00456", "06/01/2026"), ("00789", "")], pedidos
+saida = execucoes[0]
 assert sorted(f.name for f in saida.glob("*.pdf")) == ["Doc A.pdf", "Doc C.pdf", "Doc D.pdf"]
 with open(next(saida.glob("log_*.csv")), encoding="utf-8-sig", newline="") as f:
     log = list(csv.DictReader(f, delimiter=";"))
@@ -121,11 +126,12 @@ criar("dados.xlsx", cabecalho, [datetime(2026, 12, 20), "00123", "Doc A"], [date
 total, pedidos = executar()
 assert total == {"ok": 2, "erro": 0, "pulada": 3}, total
 assert [d for d, _ in pedidos] == ["00222", "00999"], pedidos
+assert sorted(f.name for f in execucoes[1].glob("*.pdf")) == ["Doc B.pdf", "Doc E.pdf"]
 
 for nomes, texto in ((["x", "X.pdf"], "repete"), (["a/b"], "não pode ser"), ([None], "vazio")):
     try:
         xl.preparar(passos, criar("ruim.xlsx", cabecalho, *[["01/01/2026", "1", n] for n in nomes]))
-    except motor.ErroRotina as e:
+    except erros.ErroRotina as e:
         assert texto in str(e), e
     else:
         raise AssertionError(nomes)
@@ -133,7 +139,8 @@ for nomes, texto in ((["x", "X.pdf"], "repete"), (["a/b"], "não pode ser"), ([N
 # Rotina sem download: a linha concluída também não é refeita
 curtos = passos[:3]
 linhas = xl.preparar(curtos, p)
-novo = lambda: motor.Sessao(url, "maria", "s3nha", CANAL, PASTA / "sem", lambda *_: None, threading.Event())  # noqa: E731
-assert motor.executar_linhas(novo(), linhas[:1])["ok"] == 1
-assert motor.executar_linhas(novo(), linhas[:1])["pulada"] == 1
+novo = lambda n: automacao.Sessao(url, "maria", "s3nha", CANAL, PASTA / f"sem_{n}", lambda *_: None,  # noqa: E731
+                                  threading.Event())
+assert automacao.executar_linhas(novo(1), linhas[:1])["ok"] == 1
+assert automacao.executar_linhas(novo(2), linhas[:1], [PASTA / "sem_1"])["pulada"] == 1
 print("Execução, log e retomada: OK")
